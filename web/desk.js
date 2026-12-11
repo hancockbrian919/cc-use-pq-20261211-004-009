@@ -17,6 +17,7 @@ const panels = {
   customs: ['清单查验', () => import('./panels/customs.js')],
   security: ['航空安检', () => import('./panels/security.js')],
   ramp: ['装载交接', () => import('./panels/ramp.js')],
+  gate: ['截点核查', () => import('./panels/gate.js')],
   history: ['处理记录', () => import('./panels/history.js')]
 };
 
@@ -88,7 +89,9 @@ function render(parcel) {
   const meta = node('p',
     waitingNames[parcel.stage === 'open' ? parcel.readiness.waiting : parcel.stage] + ' · 申报第 ' + parcel.revision + ' 版',
     'meta');
-  const enabled = parcel.stage === 'dispatched' ? ['ramp', 'history'] : Object.keys(panels);
+  const enabled = parcel.stage === 'dispatched' ? ['ramp', 'history']
+    : parcel.stage === 'allocated' ? ['warehouse', 'customs', 'security', 'ramp', 'history']
+    : Object.keys(panels);
   for (const key of enabled) {
     const tab = button(panels[key][0], () => openPanel(key, parcel, detail, tabs, tab));
     tab.setAttribute('aria-pressed', 'false');
@@ -108,7 +111,8 @@ async function openPanel(key, parcel, detail, tabs, selected) {
     const allowed = () => turn === viewGeneration;
     const content = await panel.render(parcel, {
       request,
-      submit: (action, data) => submit(key, action, data, parcel, allowed)
+      submit: (action, data) => submit(key, action, data, parcel, allowed),
+      timing
     });
     if (allowed()) detail.replaceChildren(content);
   } catch (error) {
@@ -123,6 +127,15 @@ function close() {
   const target = returnFocus?.isConnected ? returnFocus : document.querySelector('#scan-input');
   target.focus({ preventScroll: true });
   returnFocus = undefined;
+}
+
+function timing(form) {
+  const data = { ...form };
+  if (!data.completedAt) delete data.completedAt;
+  if (!data.supplementReason) delete data.supplementReason;
+  if (data.completedAt) data.completedAt = data.completedAt.trim();
+  if (data.supplementReason) data.supplementReason = data.supplementReason.trim();
+  return data;
 }
 
 function requestCode() {

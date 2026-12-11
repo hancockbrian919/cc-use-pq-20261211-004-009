@@ -35,7 +35,7 @@ export async function request(path, options) {
   return result;
 }
 
-export function field({ name, label, initial = '', type = 'text', options, help }) {
+export function field({ name, label, initial = '', type = 'text', options, help, required = true, placeholder }) {
   const wrapper = node('label', label);
   let input;
   if (options) {
@@ -55,7 +55,8 @@ export function field({ name, label, initial = '', type = 'text', options, help 
   }
   input.name = name;
   input.value = initial;
-  input.required = true;
+  input.required = required;
+  if (placeholder) input.placeholder = placeholder;
   wrapper.append(input);
   if (help) wrapper.append(node('span', help, 'note'));
   return wrapper;
@@ -89,3 +90,10 @@ export function actionForm(title, fields, submit) {
 
 export const resultChoices = [['pass', '通过'], ['hold', '待复查']];
 export const reason = label => ({ name: 'reason', label });
+export const completion = [
+  { name: 'completedAt', label: '实际完成时点（补录时填写）', required: false,
+    placeholder: '2026-12-11T04:20:00Z', help: '正常录入留空，以系统当前时刻入账。' },
+  { name: 'supplementReason', label: '补录依据', required: false,
+    help: '查验截止后补录须与实际完成时点同时填写。' }
+];
+export const trip = value => value ?? '';

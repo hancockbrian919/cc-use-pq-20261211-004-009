@@ -1,73 +1,86 @@
-import { button, field, node } from '../components.js';
-import { receiptView } from './ramp.js';
+import { button, node } from '../components.js';
+
+let labels;
+let receiptPanel;
 
 export async function render(context) {
   const flights = await context.request('/api/flights');
+  const { viewLabels } = await import('./screen.js');
+  const { admissionTag } = await import('./admission.js');
+  labels = viewLabels;
+  receiptPanel = { tag: admissionTag };
   const root = node('div');
   const heading = node('div', undefined, 'section-head');
   heading.append(node('h2', '航班交接单'), button('关闭', context.close));
-  const selection = node('div', undefined, 'manifest-selection');
-  const choice = field({
-    name: 'manifest-flight',
-    label: '航班',
-    initial: flights[0].id,
-    options: flights.map(flight => [flight.id, flight.id + ' · ' + flight.gate])
-  });
+  const select = node('label', '航班');
+  const control = node('select');
+  for (const flight of flights) {
+    const option = node('option', flight.id + ' · ' + flight.gate);
+    option.value = flight.id;
+    control.append(option);
+  }
+  select.append(control);
+  control.setAttribute('name', 'flight');
   const list = node('ul', undefined, 'fact-list');
   const notice = node('p', '', 'note');
   notice.setAttribute('role', 'status');
-  const preview = node('div', undefined, 'detail');
-  preview.hidden = true;
-  const select = choice.querySelector('select');
-  let view = 0;
-  let detailView = 0;
-  let current;
-  const refresh = button('刷新清单', () => show());
-  const next = button('下一页交接单', () => show(current));
-  const first = button('返回第一页', () => show({ cutoff: current.cutoff }));
+  const screenOut = node('div', undefined, 'detail screen-out');
+  screenOut.hidden = true;
+  const out = node('div', undefined, 'detail receipt-out');
+  out.hidden = true;
+  const next = button('下一段回执', () => show(true));
   next.hidden = true;
+  const first = button('返回第一页', () => {
+    current = undefined;
+    show();
+  });
   first.hidden = true;
-  selection.append(choice, refresh);
+  const checkpoint = button(labels.checkpoint, () => openScreen('checkpoint'));
+  const latest = button(labels.latest, () => openScreen('latest'));
+  checkpoint.setAttribute('aria-pressed', 'true');
+  latest.setAttribute('aria-pressed', 'false');
+  const screenNext = button('下一段核查', () => openScreen(pending.view, pending));
+  screenNext.hidden = true;
+  let view = 0;
+  let detail = 0;
+  let current;
+  let pending;
 
-  function selectReceipt(record) {
-    const item = node('li', undefined, 'manifest-row');
-    const details = node('small', record.parcel + ' · ' + record.grams + ' g', 'meta');
-    item.append(button(record.receipt, async () => {
-      const turn = view;
-      const detailTurn = ++detailView;
-      preview.hidden = false;
-      preview.replaceChildren(node('p', '正在读取回执', 'note'));
-      try {
-        const receipt = await context.request('/api/receipts/' + record.receipt);
-        if (turn === view && detailTurn === detailView) preview.replaceChildren(receiptView(receipt));
-      } catch (error) {
-        if (turn === view && detailTurn === detailView) {
-          preview.replaceChildren(node('p', error.message, 'danger'));
-        }
-      }
-    }), details);
-    return item;
-  }
-
-  async function show(page) {
+  async function show(continued = Boolean(current?.next)) {
     const turn = ++view;
+    const pageTurn = continued;
     const query = new URLSearchParams();
-    const flight = select.value;
-    if (page) query.set('cutoff', page.cutoff);
-    if (page?.next) query.set('after', page.next);
+    if (continued && current?.next) {
+      query.set('after', current.next);
+      query.set('cutoff', current.cutoff);
+    }
     next.disabled = true;
-    first.disabled = true;
-    preview.hidden = true;
+    out.hidden = true;
     list.replaceChildren();
     notice.classList.remove('danger');
-    notice.textContent = '正在读取航班交接单';
+    notice.textContent = '正在读取交接单';
     try {
-      const data = await context.request('/api/flights/' + flight + '/receipts?' + query);
+      const data = await context.request('/api/flights/' + control.value + '/receipts?' + query);
       if (turn !== view) return;
+      list.append(...data.records.map(record => {
+        const item = node('li', undefined, 'manifest-row');
+        item.append(button(record.receipt, () => {
+          const mine = ++detail;
+          const at = view;
+          out.hidden = false;
+          out.replaceChildren(node('p', '正在读取回执', 'note'));
+          Promise.all([context.request('/api/receipts/' + record.receipt), import('./receipt.js')])
+            .then(([receipt, { receiptView }]) => {
+              if (mine === detail && at === view) out.replaceChildren(receiptView(receipt));
+            }, error => {
+            if (mine === detail && at === view) out.replaceChildren(node('p', error.message, 'danger'));
+          });
+        }), node('small', record.parcel + ' · ' + receiptPanel.tag(record), 'meta'));
+        return item;
+      }));
       current = data;
-      list.replaceChildren(...data.records.map(selectReceipt));
       next.hidden = !data.next;
-      first.hidden = !page?.next;
+      first.hidden = !pageTurn;
       notice.textContent = data.records.length ? '本页 ' + data.records.length + ' 份回执' : '此航班还没有交接回执';
     } catch (error) {
       if (turn !== view) return;
@@ -77,15 +90,48 @@ export async function render(context) {
       notice.textContent = error.message;
       notice.classList.add('danger');
     } finally {
-      if (turn === view) {
-        next.disabled = false;
-        first.disabled = false;
-      }
+      if (turn === view) next.disabled = false;
     }
   }
 
-  select.addEventListener('change', () => show());
-  root.append(heading, selection, notice, list, next, first, preview);
+  async function openScreen(chosen, cursor) {
+    const turn = ++view;
+    const mine = ++detail;
+    checkpoint.setAttribute('aria-pressed', String(chosen === 'checkpoint'));
+    latest.setAttribute('aria-pressed', String(chosen === 'latest'));
+    screenOut.hidden = false;
+    screenOut.replaceChildren(node('p', '正在读取截点核查', 'note'));
+    const query = new URLSearchParams({ view: chosen });
+    if (cursor) {
+      query.set('cutoff', cursor.screeningCutoff);
+      query.set('after', cursor.at);
+    }
+    try {
+      const data = await context.request('/api/flights/' + control.value + '/screen?' + query);
+      if (mine !== detail || turn !== view) return;
+      pending = { view: chosen, screeningCutoff: data.screeningCutoff, at: data.next };
+      screenNext.hidden = !data.next;
+      const { screenView } = await import('./screen.js');
+  if (mine !== detail || turn !== view) return;
+  screenOut.replaceChildren(screenView(data));
+    } catch (error) {
+      if (mine !== detail || turn !== view) return;
+      pending = undefined;
+      screenNext.hidden = true;
+      screenOut.replaceChildren(node('p', error.message, 'danger'));
+    }
+  }
+
+  control.addEventListener('change', () => {
+    current = undefined;
+    first.hidden = true;
+    screenOut.hidden = true;
+    screenNext.hidden = true;
+    show(false);
+  });
+  const tabs = node('div', undefined, 'tablist');
+  tabs.append(checkpoint, latest, screenNext);
+  root.append(heading, select, notice, list, next, first, tabs, screenOut, out);
   await show();
   return root;
 }

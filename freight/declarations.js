@@ -41,7 +41,7 @@ export function register(id, input) {
   };
 }
 
-export function revise(parcel, input) {
+export function revise(parcel, input, stamp) {
   requireOpen(parcel);
   object(input, '申报更正', ['seal', 'items', 'reason']);
   const reason = text(input.reason, '更正原因');
@@ -56,7 +56,8 @@ export function revise(parcel, input) {
     scan: null,
     decisions: {},
     inspection: null,
-    revisionReason: reason
+    revisionReason: reason,
+    revisedAt: stamp
   };
 }
 
@@ -74,7 +75,7 @@ function measuredCounts(items, counts) {
   return items.map(row => ({ id: row.id, units: found.get(row.id) ?? 0 }));
 }
 
-export function recordScan(parcel, input, actor) {
+export function recordScan(parcel, input, actor, stamp) {
   requireOpen(parcel);
   object(input, '复核扫描', ['seal', 'grams', 'counts']);
   const seal = code(input.seal, '扫码封签');
@@ -97,7 +98,8 @@ export function recordScan(parcel, input, actor) {
     grams,
     counts,
     discrepancies,
-    actor
+    actor,
+    recordedAt: stamp
   };
 
   // On each physical scan, approvals are re-established against the new observation.

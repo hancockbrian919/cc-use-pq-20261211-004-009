@@ -1,26 +1,18 @@
 import { actionForm, facts, node, reason } from '../components.js';
-
-export function receiptView(receipt) {
-  const panel = node('div');
-  panel.append(node('h3', '已冻结的承运回执'),
-    facts([
-      '回执 ' + receipt.receipt,
-      '航班 ' + receipt.flight + ' · 封签 ' + receipt.seal,
-      '申报第 ' + receipt.revision + ' 版 · ' + receipt.grams + ' g',
-      '交接时点 ' + receipt.occurredAt,
-      ...receipt.lines.map(line => line.id + ' · ' + line.label + ' · ' + line.units + ' 件 · ' + line.checked.reason),
-      '安检依据 ' + receipt.inspection.reason
-    ]));
-  return panel;
-}
+import { admissionTitle } from './admission.js';
 
 export async function render(parcel, context) {
-  if (parcel.dispatch) return receiptView(await context.request('/api/receipts/' + parcel.dispatch.receipt));
+  if (parcel.dispatch) {
+    const { receiptView: view } = await import('./receipt.js');
+    return view(await context.request('/api/receipts/' + parcel.dispatch.receipt));
+  }
   const panel = node('div');
   panel.append(node('h3', '航班额度与装载'));
   if (parcel.allocation) {
     const { seal, flight } = parcel.allocation;
-    panel.append(node('p', '已预留 ' + flight + ' · ' + parcel.allocation.grams + ' g'));
+    panel.append(node('p', '已预留 ' + flight + ' · ' + parcel.allocation.grams + ' g · '
+      + (parcel.allocation.screeningAdmission
+        ? admissionTitle(parcel.allocation.screeningAdmission) : '未设卡口'), 'meta'));
     panel.append(actionForm('确认交接', [
       { name: 'seal', label: '交接封签', initial: seal },
       { name: 'receipt', label: '承运回执编码' }

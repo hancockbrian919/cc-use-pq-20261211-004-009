@@ -1,9 +1,13 @@
 import { DatabaseSync } from 'node:sqlite';
 import { createHash } from 'node:crypto';
-import { code, integer, text, choice, object, conflict, requireFact, notFound, roles } from '../freight/terms.js';
+import { code, integer, choice, object, conflict, requireFact, notFound, roles } from '../freight/terms.js';
 import { register, revise, recordScan, declarationSummary } from '../freight/declarations.js';
-import { decideDeclaration, inspectParcel, readiness } from '../freight/checkpoint.js';
-import { allocate, release, dispatch, frozenHandoff, flightUsage, flightCatalog } from '../freight/ramp.js';
+import { decideDeclaration, inspectParcel, readiness, approvalTime, checkCutoff } from '../freight/checkpoint.js';
+import {
+  allocate, release, dispatch, frozenHandoff, flightUsage, flightCatalog, flightById, configureGate
+} from '../freight/ramp.js';
+
+export const views = Object.freeze(['checkpoint', 'latest']);
 
 const tables = String.raw`
   PRAGMA foreign_keys = ON;
@@ -17,7 +21,7 @@ const tables = String.raw`
   CREATE INDEX IF NOT EXISTS waiting_parcels ON parcels(waiting, id);
   CREATE TABLE IF NOT EXISTS journal (
     seq INTEGER PRIMARY KEY, request TEXT NOT NULL UNIQUE, digest TEXT NOT NULL,
-    parcel TEXT NOT NULL REFERENCES parcels(id), version INTEGER NOT NULL,
+    parcel TEXT NOT NULL, version INTEGER NOT NULL,
     role TEXT NOT NULL, action TEXT NOT NULL, stamp TEXT NOT NULL, response TEXT NOT NULL
   );
   CREATE INDEX IF NOT EXISTS parcel_events ON journal(parcel, seq DESC);
@@ -25,14 +29,17 @@ const tables = String.raw`
     seq INTEGER PRIMARY KEY REFERENCES journal(seq), input TEXT NOT NULL
   );
   CREATE TABLE IF NOT EXISTS receipts (
-    receipt TEXT PRIMARY KEY, parcel TEXT NOT NULL REFERENCES parcels(id),
+    receipt TEXT PRIMARY KEY, parcel TEXT NOT NULL,
     flight TEXT NOT NULL, json TEXT NOT NULL
   );
   CREATE INDEX IF NOT EXISTS flight_receipts ON receipts(flight, receipt);
+  CREATE TABLE IF NOT EXISTS gates (
+    flight TEXT PRIMARY KEY, screening TEXT NOT NULL, handoff TEXT NOT NULL, stamp TEXT NOT NULL
+  );
 `;
 
 const permits = {
-  register: 'warehouse', revise: 'warehouse', scan: 'warehouse',
+  register: 'warehouse', revise: 'warehouse', scan: 'warehouse', cutoff: 'ramp',
   decide: 'customs', inspect: 'security', allocate: 'ramp', release: 'ramp', dispatch: 'ramp'
 };
 
@@ -48,19 +55,24 @@ function digest(input) {
   return createHash('sha256').update(JSON.stringify(canonical(input))).digest('hex');
 }
 
+function sameTime(left, right) {
+  return Date.parse(left) === Date.parse(right);
+}
+
 export function summary(parcel, version) {
   const load = readiness(parcel);
-  const waiting = parcel.stage === 'open' ? load.waiting : parcel.stage;
   return {
     id: parcel.id,
     version,
     revision: parcel.revision,
     stage: parcel.stage,
-    waiting,
+    waiting: parcel.stage === 'open' ? load.waiting : parcel.stage,
     allocation: parcel.allocation?.flight ?? null,
     receipt: parcel.dispatch?.receipt ?? null,
     discrepancyCount: parcel.scan?.discrepancies.length ?? 0,
     pendingLines: load.pendingLines,
+    ...(parcel.allocation?.screeningAdmission
+      ? { screeningAdmission: parcel.allocation.screeningAdmission } : {}),
     ...declarationSummary(parcel)
   };
 }
@@ -68,12 +80,40 @@ export function summary(parcel, version) {
 function validateCommand(input) {
   object(input, '操作', ['request', 'parcel', 'version', 'role', 'action', 'data']);
   code(input.request, '请求号');
-  code(input.parcel, '货箱');
+  code(input.parcel, '货箱或航班');
   choice(input.role, '岗位', Object.keys(roles));
   choice(input.action, '操作类型', Object.keys(permits));
   integer(input.version, '工单版本', 0, Number.MAX_SAFE_INTEGER);
   requireFact(input.role === permits[input.action], 'WRONG_ROLE', '该岗位不能提交这项操作');
+  if (input.action === 'scan') {
+    requireFact(!('completedAt' in input.data) && !('supplementReason' in input.data),
+      'SCAN_IS_NOT_SUPPLEMENT', '实扫只按当前系统时刻入账；补录请走清单查验或安检');
+  }
   return input;
+}
+
+function approvalRows(state) {
+  return state.items.map(item => {
+    const decision = state.decisions[item.id];
+    return {
+      line: item.id,
+      outcome: decision?.outcome ?? null,
+      completedAt: approvalTime(decision),
+      recordedAt: decision?.recordedAt ?? null
+    };
+  }).concat({
+    line: 'INSPECTION',
+    outcome: state.inspection?.outcome ?? null,
+    completedAt: approvalTime(state.inspection),
+    recordedAt: state.inspection?.recordedAt ?? null
+  });
+}
+
+function screeningState(rows, cutoff) {
+  const late = rows.some(row => row.completedAt !== null && Date.parse(row.completedAt) > Date.parse(cutoff));
+  const pending = rows.some(row => row.outcome !== 'pass' || row.completedAt === null);
+  if (pending) return 'pending';
+  return late ? 'late' : 'cleared';
 }
 
 export class Ledger {
@@ -95,20 +135,63 @@ export class Ledger {
     return this.database.prepare('SELECT COALESCE(MAX(seq),0) value FROM journal').get().value;
   }
 
+  arrival() {
+    return this.database.prepare('SELECT COALESCE(MAX(rowid),0) checkpoint FROM receipts').get().checkpoint;
+  }
+
   flightParcels(flight) {
     return this.database.prepare('SELECT json FROM parcels WHERE flight=?').all(flight)
       .map(row => JSON.parse(row.json));
+  }
+
+  gate(flight) {
+    const rows = this.database.prepare('SELECT flight,screening,handoff,stamp FROM gates').all();
+    const pick = rows.find(row => row.flight === flight) ?? rows.find(row => row.flight === '*');
+    return pick ? { flight: pick.flight, screening: pick.screening, handoff: pick.handoff, stamp: pick.stamp } : null;
+  }
+
+  gates() {
+    const rows = this.database.prepare('SELECT flight,screening,handoff,stamp FROM gates').all();
+    const global = rows.find(row => row.flight === '*') ?? null;
+    return {
+      global: global
+        ? { screening: global.screening, handoff: global.handoff, stamp: global.stamp } : null,
+      flights: flightCatalog.map(flight => {
+        const specific = rows.find(row => row.flight === flight.id);
+        const gate = specific ?? global;
+        return {
+          id: flight.id,
+          screening: gate?.screening ?? null,
+          handoff: gate?.handoff ?? null,
+          source: specific ? 'flight' : gate ? 'default' : null,
+          stamp: gate?.stamp ?? null
+        };
+      })
+    };
+  }
+
+  saveGate(data, stamp, fallbackFlight) {
+    object(data, '设置卡口', ['screeningCutoff', 'handoffCutoff'], ['flight']);
+    const saved = configureGate({ stage: 'open' }, data, stamp).cutoff;
+    const target = flightById(data.flight ?? fallbackFlight).id;
+    this.database.prepare(`
+      INSERT INTO gates(flight,screening,handoff,stamp) VALUES (?,?,?,?)
+      ON CONFLICT(flight) DO UPDATE SET screening=excluded.screening,
+        handoff=excluded.handoff, stamp=excluded.stamp
+    `).run(target, saved.screening, saved.handoff, stamp);
+    return { flight: target, ...saved };
   }
 
   decide(current, input, stamp) {
     const { action, data, role } = input;
     switch (action) {
       case 'register': return register(input.parcel, data);
-      case 'revise': return revise(current, data);
-      case 'scan': return recordScan(current, data, role);
-      case 'decide': return decideDeclaration(current, data, role);
-      case 'inspect': return inspectParcel(current, data, role);
-      case 'allocate': return allocate(current, data, this.flightParcels(data?.flight ?? ''));
+      case 'revise': return revise(current, data, stamp);
+      case 'scan': return recordScan(current, data, role, stamp);
+      case 'decide': return decideDeclaration(current, data, role, stamp);
+      case 'inspect': return inspectParcel(current, data, role, stamp);
+      case 'allocate': return allocate(current, data, this.flightParcels(data?.flight ?? ''), stamp,
+        this.gate(data?.flight ?? ''));
       case 'release': return release(current, data);
       case 'dispatch': return dispatch(current, data, role, stamp);
     }
@@ -126,6 +209,8 @@ export class Ledger {
         return { ...JSON.parse(prior.response), replayed: true };
       }
 
+      const stamp = this.clock().toISOString();
+      if (input.action === 'cutoff') return this.executeGate(input, fingerprint, stamp);
       const row = this.versioned(input.parcel);
       if (input.action === 'register') {
         conflict(!row && input.version === 0, 'ALREADY_REGISTERED', '货箱已存在或登记版本有误');
@@ -135,7 +220,6 @@ export class Ledger {
           { currentVersion: row.version });
       }
 
-      const stamp = this.clock().toISOString();
       const next = this.decide(row ? JSON.parse(row.json) : null, input, stamp);
       const version = (row?.version ?? 0) + 1;
       const record = summary(next, version);
@@ -147,18 +231,32 @@ export class Ledger {
 
       if (input.action === 'dispatch') this.saveReceipt(next);
       const response = { parcel: record, stamp };
-      const logged = this.database.prepare(`
-        INSERT INTO journal(request,digest,parcel,version,role,action,stamp,response)
-        VALUES (?,?,?,?,?,?,?,?)
-      `).run(input.request, fingerprint, next.id, version, input.role, input.action, stamp, JSON.stringify(response));
-      this.database.prepare('INSERT INTO event_facts(seq,input) VALUES (?,?)')
-        .run(logged.lastInsertRowid, JSON.stringify(input.data));
+      this.log(input, fingerprint, next.id, version, stamp, response);
       this.database.exec('COMMIT');
       return { ...response, replayed: false };
     } catch (error) {
       this.database.exec('ROLLBACK');
       throw error;
     }
+  }
+
+  executeGate(input, fingerprint, stamp) {
+    requireFact(input.version === 0, 'STALE_VERSION', '设置卡口不涉及货箱版本，请使用版本 0');
+    const saved = this.saveGate(input.data, stamp, input.parcel);
+    const response = { gate: saved, stamp };
+    this.log(input, fingerprint, saved.flight, 0, stamp, response);
+    this.database.exec('COMMIT');
+    return { ...response, replayed: false };
+  }
+
+  log(input, fingerprint, parcel, version, stamp, response) {
+    const logged = this.database.prepare(`
+      INSERT INTO journal(request,digest,parcel,version,role,action,stamp,response)
+      VALUES (?,?,?,?,?,?,?,?)
+    `).run(input.request, fingerprint, parcel, version, input.role,
+      input.action, stamp, JSON.stringify(response));
+    this.database.prepare('INSERT INTO event_facts(seq,input) VALUES (?,?)')
+      .run(logged.lastInsertRowid, JSON.stringify(input.data));
   }
 
   saveReceipt(parcel) {
@@ -244,7 +342,7 @@ export class Ledger {
       requireFact(cutoff !== undefined, 'MANIFEST_TOKEN', '翻页须使用原单据清单截点');
     }
     integer(limit, '每页容量', 1, 25);
-    const latest = this.manifestCutoff();
+    const latest = this.arrival();
     const snapshot = cutoff === undefined ? latest : integer(cutoff, '清单截点', 0, latest);
     const rows = this.database.prepare(`
       SELECT receipt,parcel,json FROM receipts
@@ -258,13 +356,161 @@ export class Ledger {
         parcel: record.parcel,
         grams: data.grams,
         occurredAt: data.occurredAt,
-        handling: data.handling
+        handling: data.handling,
+        screeningAdmission: data.screeningAdmission
       };
     });
     return { flight: flight.id, cutoff: snapshot, records, next: rows.length > limit ? records.at(-1).receipt : null };
   }
 
   manifestCutoff() {
-    return this.database.prepare('SELECT COALESCE(MAX(rowid),0) checkpoint FROM receipts').get().checkpoint;
+    return this.arrival();
+  }
+
+  // Reconstructs the parcel state the station knew at a point in time from the
+  // operation journal, so later backfills, scans or handoffs cannot rewrite it.
+  knowledge(parcelId, point) {
+    const rows = this.database.prepare(`
+      SELECT j.action,j.stamp,f.input FROM journal j
+      JOIN event_facts f ON f.seq=j.seq
+      WHERE j.parcel=? AND j.stamp<=? ORDER BY j.seq
+    `).all(parcelId, point);
+    const state = { items: [], decisions: {}, inspection: null, allocation: null,
+      dispatch: null, lastFlight: null };
+    for (const event of rows) {
+      const data = JSON.parse(event.input);
+      if (event.action === 'register' || event.action === 'revise') {
+        state.items = data.items.map(row => ({ id: row.id }));
+        state.decisions = {};
+        state.inspection = null;
+        state.allocation = null;
+        state.dispatch = null;
+      } else if (event.action === 'scan') {
+        state.decisions = {};
+        state.inspection = null;
+      } else if (event.action === 'decide') {
+        state.decisions[data.id] = {
+          outcome: data.outcome,
+          recordedAt: event.stamp,
+          completedAt: data.completedAt ?? event.stamp
+        };
+      } else if (event.action === 'inspect') {
+        state.inspection = {
+          outcome: data.outcome,
+          method: data.method,
+          recordedAt: event.stamp,
+          completedAt: data.completedAt ?? event.stamp
+        };
+      } else if (event.action === 'allocate') {
+        state.allocation = { flight: data.flight, allocatedAt: event.stamp };
+        state.lastFlight = data.flight;
+      } else if (event.action === 'release') {
+        state.allocation = null;
+        state.lastFlight = null;
+      } else if (event.action === 'dispatch') {
+        state.dispatch = { flight: data.flight, receipt: data.receipt, occurredAt: event.stamp };
+        state.lastFlight = data.flight;
+      }
+    }
+    return state;
+  }
+
+  screen(flightId, { view = 'checkpoint', after = '', cutoff, limit = 12 } = {}) {
+    const flight = flightById(flightId);
+    choice(view, '核查口径', views);
+    if (after) code(after, '翻页位置');
+    integer(limit, '每页容量', 1, 25);
+    const gate = this.gate(flight.id);
+    if (!gate) {
+      return { flight: flight.id, view, screeningCutoff: null, handoffCutoff: null,
+        gateStamp: null, cutoff: null, page: [], next: null,
+        totals: { admitted: 0, pending: 0, late: 0 } };
+    }
+    const point = cutoff === undefined ? gate.screening : cutoff;
+    conflict(sameTime(point, gate.screening), 'SCREEN_CUTOFF_CHANGED',
+      '所选截点与当前卡口不一致，请返回第一页', { currentCutoff: gate.screening });
+    if (after) {
+      conflict(sameTime(cutoff, gate.screening), 'SCREEN_CUTOFF_CHANGED',
+        '翻页须沿用原核查截点', { currentCutoff: gate.screening });
+    }
+    const rows = [];
+    for (const record of this.database.prepare('SELECT id,json FROM parcels').all()) {
+      const parcel = JSON.parse(record.json);
+      const live = parcel.allocation?.flight === flight.id
+        || parcel.dispatch?.flight === flight.id
+        || parcel.lastFlight === flight.id;
+      if (!live) continue;
+      // The roster is the parcels currently booked on the flight; the checkpoint view
+      // replays the immutable journal to show what had actually been recorded by the
+      // screening cutoff, so a later backfill can never move itself into that snapshot.
+      const past = view === 'checkpoint' ? this.knowledge(parcel.id, gate.screening) : null;
+      rows.push(view === 'latest'
+        ? this.latestRow(parcel, gate)
+        : this.checkpointRow(parcel, past, gate));
+    }
+    rows.sort((left, right) => left.parcel.localeCompare(right.parcel, 'en'));
+    const totals = rows.reduce((count, row) => {
+      count[row.state] += 1;
+      return count;
+    }, { admitted: 0, pending: 0, late: 0 });
+    const offset = after ? rows.findIndex(row => row.parcel > after) : 0;
+    const slice = rows.slice(offset, offset + limit);
+    return {
+      flight: flight.id,
+      view,
+      screeningCutoff: gate.screening,
+      handoffCutoff: gate.handoff,
+      gateStamp: gate.stamp,
+      cutoff: gate.screening,
+      page: slice,
+      totals,
+      next: offset + limit < rows.length ? slice.at(-1).parcel : null
+    };
+  }
+
+  checkpointRow(parcel, past, gate) {
+    const rows = approvalRows(past);
+    const entered = rows.map(row => ({
+      line: row.line,
+      outcome: row.recordedAt !== null && Date.parse(row.recordedAt) <= Date.parse(gate.screening)
+        ? row.outcome : null,
+      completedAt: row.recordedAt !== null && Date.parse(row.recordedAt) <= Date.parse(gate.screening)
+        ? row.completedAt : null,
+      entered: row.recordedAt !== null && Date.parse(row.recordedAt) <= Date.parse(gate.screening)
+    }));
+    // At the screening cutoff the station only knew entries that had already been
+    // recorded; later backfills cannot be counted into this earlier snapshot.
+    const approved = entered.every(row => row.entered && row.outcome === 'pass');
+    return {
+      parcel: parcel.id,
+      stage: past.dispatch ? 'dispatched' : past.allocation ? 'allocated' : 'open',
+      state: approved ? 'admitted' : 'pending',
+      receipt: past.dispatch?.receipt ?? null,
+      handedOverAt: past.dispatch?.occurredAt ?? null,
+      lines: entered
+    };
+  }
+
+  latestRow(parcel, gate) {
+    const rows = approvalRows(parcel);
+    const outcome = checkCutoff(parcel, null, gate.screening);
+    const state = outcome.admitted ? 'admitted' : (screeningState(rows, gate.screening) === 'pending' ? 'pending' : 'late');
+    return {
+      parcel: parcel.id,
+      stage: parcel.stage,
+      state,
+      receipt: parcel.dispatch?.receipt ?? null,
+      handedOverAt: parcel.dispatch?.occurredAt ?? null,
+      screeningAdmission: outcome.admitted
+        ? (outcome.supplemented ? 'supplemented' : 'on-time') : null,
+      late: outcome.late.map(row => row.line),
+      lines: rows.map(row => ({
+        line: row.line,
+        outcome: row.outcome,
+        completedAt: row.completedAt,
+        recordedAt: row.recordedAt,
+        entered: row.recordedAt !== null && Date.parse(row.recordedAt) <= Date.parse(gate.screening)
+      }))
+    };
   }
 }

@@ -33,6 +33,16 @@ export function integer(value, label, min, max) {
   return value;
 }
 
+export function instant(value, label) {
+  const epoch = typeof value === 'string' ? Date.parse(value) : NaN;
+  requireFact(Number.isFinite(epoch), 'INVALID_INSTANT', label + '须为可识别的 ISO 时点');
+  return new Date(epoch).toISOString();
+}
+
+export function before(left, right) {
+  return Date.parse(left) < Date.parse(right);
+}
+
 export function choice(value, label, allowed) {
   requireFact(allowed.includes(value), 'INVALID_CHOICE', label + '超出选项范围', { allowed });
   return value;

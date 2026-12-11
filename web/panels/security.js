@@ -1,4 +1,4 @@
-import { actionForm, facts, node, resultChoices, reason } from '../components.js';
+import { actionForm, completion, facts, node, resultChoices, reason } from '../components.js';
 
 const screeningMethods = [['xray', '通道判图'], ['manual', '人工复查']];
 
@@ -8,10 +8,13 @@ export function render(parcel, context) {
   panel.append(node('h3', '整箱航空安检'),
     node('p', controlled ? '受限货 · 须人工复查' : '普通货 · 支持通道判图或人工复查', 'note'));
   if (parcel.inspection) {
-    const { method, outcome, reason: evidence } = parcel.inspection;
+    const { method, outcome, reason: evidence, completedAt, supplement } = parcel.inspection;
+    const timing = supplement
+      ? ' · 截点后补录（完成 ' + completedAt + '，录入 ' + supplement.recordedAt + '）'
+      : ' · 完成 ' + completedAt;
     panel.append(facts([
       screeningMethods.find(choice => choice[0] === method)[1],
-      (outcome === 'pass' ? '通过' : '待复查') + ' · ' + evidence
+      (outcome === 'pass' ? '通过' : '待复查') + ' · ' + evidence + timing
     ]));
   }
   if (parcel.stage !== 'open') return panel;
@@ -22,7 +25,8 @@ export function render(parcel, context) {
   panel.append(actionForm('保存安检', [
     { name: 'method', label: '安检方式', options: screeningMethods, initial: controlled ? 'manual' : 'xray' },
     { name: 'outcome', label: '安检结论', options: resultChoices, initial: 'pass' },
-    reason('安检依据')
-  ], form => context.submit('inspect', form)));
+    reason('安检依据'),
+    ...completion
+  ], form => context.submit('inspect', context.timing(form))));
   return panel;
 }

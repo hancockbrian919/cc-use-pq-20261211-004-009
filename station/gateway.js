@@ -62,10 +62,19 @@ async function api(ledger, request, response, url) {
     limit: number(searchParams, 'limit', 12)
   }));
   if (pathname === '/api/flights') return json(response, ledger.flights());
+  if (pathname === '/api/gates') return json(response, ledger.gates());
   const [, , resource, key, action, item, extra] = pathname.split('/');
   if (extra !== undefined || !key) throw notFound('查询');
   if (resource === 'parcels' && action === 'history' && item && /^\d+$/.test(item)) {
     return json(response, ledger.historyFact(key, Number(item)));
+  }
+  if (resource === 'flights' && action === 'screen') {
+    return json(response, ledger.screen(key, {
+      view: searchParams.get('view') ?? 'checkpoint',
+      after: searchParams.get('after') ?? '',
+      cutoff: searchParams.has('cutoff') ? searchParams.get('cutoff') : undefined,
+      limit: number(searchParams, 'limit', 12)
+    }));
   }
   if (item !== undefined) throw notFound('查询');
   if (resource === 'parcels' && !action) return json(response, ledger.detail(key));

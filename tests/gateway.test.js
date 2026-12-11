@@ -159,3 +159,34 @@ test('browser assets expose only built public resources with mode-specific cachi
   assert.equal((await payload(send, '/node_modules/package.js', 404)).code, 'NOT_FOUND');
   assert.equal((await payload(send, '/split/absent.js', 404)).code, 'NOT_FOUND');
 });
+
+test('gate configuration and screening views are exposed read-only over HTTP', async context => {
+  const { ledger, send, prepare, reserve, handOver } = await service(context);
+  const gate = await payload(send, '/api/commands', 201, post({
+    request: 'GATE-1', parcel: 'ZX-610', version: 0, role: 'ramp', action: 'cutoff',
+    data: { screeningCutoff: '2026-12-11T00:20:00Z', handoffCutoff: '2026-12-11T02:00:00Z', flight: 'ZX-610' }
+  }));
+  assert.equal(gate.parcel, undefined);
+  assert.equal(gate.gate.flight, 'ZX-610');
+  const gates = await payload(send, '/api/gates', 200);
+  assert.equal(gates.flights.find(row => row.id === 'ZX-610').source, 'flight');
+  assert.equal(gates.flights.find(row => row.id === 'ZX-615').source, null);
+  prepare('BOX-GATE');
+  reserve('BOX-GATE');
+  handOver('BOX-GATE', 'RCPT-GATE');
+  assert.equal(ledger.receipt('RCPT-GATE').cutoff.screening, '2026-12-11T00:20:00.000Z');
+  assert.equal(ledger.receipt('RCPT-GATE').screeningAdmission, 'on-time');
+  const checkpoint = await payload(send, '/api/flights/ZX-610/screen?view=checkpoint', 200);
+  assert.equal(checkpoint.view, 'checkpoint');
+  assert.deepEqual(checkpoint.page.map(row => row.parcel), ['BOX-GATE']);
+  const latest = await payload(send, '/api/flights/ZX-610/screen?view=latest', 200);
+  assert.equal(latest.page[0].screeningAdmission, 'on-time');
+  const bad = await payload(send, '/api/flights/ZX-610/screen?view=other', 422);
+  assert.equal(bad.code, 'INVALID_CHOICE');
+  const late = await payload(send, '/api/flights/ZX-610/screen?after=BOX-GATE&cutoff='
+    + '2026-12-11T00:21:00.000Z&view=latest', 409);
+  assert.equal(late.code, 'SCREEN_CUTOFF_CHANGED');
+  const noGate = await payload(send, '/api/flights/ZX-612/screen', 200);
+  assert.equal(noGate.screeningCutoff, null);
+  assert.deepEqual(noGate.page, []);
+});

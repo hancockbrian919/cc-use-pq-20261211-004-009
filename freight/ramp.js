@@ -1,6 +1,6 @@
-import { code, integer, text, object, conflict, requireFact, requireOpen } from './terms.js';
+import { code, text, object, conflict, requireFact, requireOpen, instant, before } from './terms.js';
 import { declarationSummary } from './declarations.js';
-import { requireCleared } from './checkpoint.js';
+import { requireCleared, clearance, checkCutoff, approvalTime } from './checkpoint.js';
 
 export const flightCatalog = Object.freeze([
   Object.freeze({ id: 'ZX-610', gate: '东侧 1', allowance: 18000, controlledAllowance: 5000 }),
@@ -25,36 +25,76 @@ export function flightById(id) {
   return flight;
 }
 
-export function allocate(parcel, input, currentParcels) {
+export function gateCutoffs(input, prior, stamp) {
+  const screening = input.screeningCutoff === undefined
+    ? prior?.screening : instant(input.screeningCutoff, '分拣查验截止时点');
+  const handoff = input.handoffCutoff === undefined
+    ? prior?.handoff : instant(input.handoffCutoff, '装板交接截止时点');
+  requireFact(screening && handoff, 'CUTOFF_REQUIRED', '设置卡口须同时填写两道截止时点');
+  requireFact(before(screening, handoff), 'CUTOFF_ORDER',
+    '装板交接截止时点须晚于分拣查验截止时点', { screening, handoff });
+  return { screening, handoff, recordedAt: stamp };
+}
+
+export function configureGate(parcel, input, stamp) {
+  requireOpen(parcel);
+  object(input, '设置卡口', ['screeningCutoff', 'handoffCutoff'], ['flight']);
+  return { cutoff: gateCutoffs(input, null, stamp) };
+}
+
+export function admissionOf(parcel, gate) {
+  const outcome = checkCutoff(parcel, null, gate?.screening);
+  if (!gate) return { admission: null, ...outcome };
+  if (!outcome.admitted) return { admission: 'missed', ...outcome };
+  return { admission: outcome.supplemented ? 'supplemented' : 'on-time', ...outcome };
+}
+
+export function allocate(parcel, input, currentParcels, stamp, gate) {
   requireOpen(parcel);
   requireCleared(parcel);
   object(input, '预留', ['flight']);
   const flight = flightById(input.flight);
-  const allocated = flightUsage(currentParcels);
+  const taken = flightUsage(currentParcels);
   const grams = parcel.scan.grams;
   const handling = declarationSummary(parcel).handling;
+  const outcome = admissionOf(parcel, gate);
+  if (gate) {
+    conflict(outcome.admitted, 'SCREENING_CUTOFF_MISSED',
+      '货箱实际完成清单查验及安检时点已超过该航班查验截止，不能装入该航班',
+      { flight: flight.id, screeningCutoff: gate.screening, late: outcome.late });
+  }
 
-  conflict(allocated.grams + grams <= flight.allowance,
-    'OVER_CAPACITY', '航班总额度不足', { available: flight.allowance - allocated.grams, required: grams });
+  conflict(taken.grams + grams <= flight.allowance,
+    'OVER_CAPACITY', '航班总额度不足', { available: flight.allowance - taken.grams, required: grams });
   const restricted = handling === 'controlled' ? grams : 0;
-  conflict(allocated.controlledGrams + restricted <= flight.controlledAllowance,
+  conflict(taken.controlledGrams + restricted <= flight.controlledAllowance,
     'OVER_CONTROLLED_CAPACITY', '当前航班受限货额度不足',
-    { available: flight.controlledAllowance - allocated.controlledGrams, required: restricted });
+    { available: flight.controlledAllowance - taken.controlledGrams, required: restricted });
 
   return {
     ...parcel,
     stage: 'allocated',
-    allocation: { flight: flight.id, grams, handling, revision: parcel.revision, seal: parcel.seal }
+    allocation: {
+      flight: flight.id, grams, handling, revision: parcel.revision,
+      scan: parcel.scan.generation, seal: parcel.seal,
+      cutoff: gate ? { screening: gate.screening, handoff: gate.handoff } : null,
+      screeningAdmission: outcome.admission,
+      allocatedAt: stamp,
+      lastFlight: flight.id
+    }
   };
 }
 
 export function release(parcel, input) {
   conflict(parcel.stage === 'allocated', 'NOT_RESERVED', '只有尚未交接的预留可以解除');
   object(input, '解除预留', ['reason']);
-  return { ...parcel, stage: 'open', allocation: null, releaseReason: text(input.reason, '解除依据') };
+  return {
+    ...parcel, stage: 'open', allocation: null, lastFlight: null,
+    releaseReason: text(input.reason, '解除依据')
+  };
 }
 
-export function dispatch(parcel, input, actor, occurredAt) {
+export function dispatch(parcel, input, actor, stamp) {
   conflict(parcel.stage === 'allocated', 'NOT_RESERVED', '须预留航班才可交接');
   requireCleared(parcel);
   object(input, '装载交接', ['seal', 'flight', 'receipt']);
@@ -63,16 +103,33 @@ export function dispatch(parcel, input, actor, occurredAt) {
   const receipt = code(input.receipt, '承运回执');
   conflict(seal === parcel.allocation.seal, 'SEAL_MISMATCH', '交接封签与装载预留不符');
   conflict(flight.id === parcel.allocation.flight, 'FLIGHT_MISMATCH', '交接航班与预留航班不符');
+  requireFact(parcel.allocation.revision === parcel.revision
+    && parcel.allocation.scan === parcel.scan.generation,
+    'ALLOCATION_STALE', '预留后申报或实扫已变化，请解除预留后重新办理');
+  const gate = parcel.allocation.cutoff;
+  let admission = parcel.allocation.screeningAdmission;
+  if (gate) {
+    conflict(before(stamp, gate.handoff), 'HANDOFF_CUTOFF_MISSED',
+      '交接时点须早于装板交接截止时点', { handoffCutoff: gate.handoff, handedOverAt: stamp });
+    const outcome = admissionOf(parcel, gate);
+    conflict(outcome.admitted, 'SCREENING_CUTOFF_MISSED',
+      '货箱实际完成清单查验及安检时点已超过该航班查验截止，不能装入该航班',
+      { flight: flight.id, screeningCutoff: gate.screening, late: outcome.late });
+    admission = outcome.admission;
+  }
   return {
     ...parcel,
     stage: 'dispatched',
     dispatch: {
       receipt,
-      occurredAt,
+      occurredAt: stamp,
       actor,
       seal,
       flight: flight.id,
-      revision: parcel.revision
+      revision: parcel.revision,
+      cutoff: gate ? { ...gate } : null,
+      screeningAdmission: admission,
+      lastFlight: flight.id
     }
   };
 }
@@ -89,8 +146,15 @@ export function frozenHandoff(parcel) {
     revision: signed.revision,
     grams: allocation.grams,
     handling: allocation.handling,
-    lines: items.map(item => ({ ...item, checked: decisions[item.id] })),
+    cutoff: signed.cutoff ?? null,
+    screeningAdmission: signed.screeningAdmission ?? null,
+    lines: items.map(item => ({
+      ...item,
+      checked: decisions[item.id],
+      completedAt: approvalTime(decisions[item.id])
+    })),
     scan,
-    inspection
+    inspection: inspection ? { ...inspection, completedAt: approvalTime(inspection) } : null,
+    approval: clearance(parcel)
   };
 }
